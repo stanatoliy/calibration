@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use broadcast_monitor::proto::ChunkPoint;
+use broadcast_monitor::timefmt::START_FMT;
 
 /// Один распарсенный замер из UDP-датаграммы RDPOLL.
 ///
@@ -27,6 +28,9 @@ pub struct Sample {
     /// Давление (по умолчанию на графике не рисуется).
     #[serde(default)]
     pub pressure: Option<f64>,
+    /// Чётность цикла прибора из телеметрии ("odd" / "even"); None — пока неизвестна.
+    #[serde(default)]
+    pub cycle_parity: Option<String>,
 }
 
 /// Точка графика: [cycle_time (мс), значение].
@@ -38,8 +42,13 @@ pub struct EventCycle {
     /// Сервер-источник (IP), с которого пришли данные цикла.
     pub source: String,
     pub event_id: i64,
-    /// Локальное время первого замера цикла, формат "ЧЧ:ММ:СС".
+    /// Локальное время первого замера цикла, «ГГГГ-ММ-ДД ЧЧ:ММ» (`START_FMT`).
     pub started_at: String,
+    /// Архивный замер — из какой таблицы mgaplot2.db (`db::SRC_SENSORS` /
+    /// `db::SRC_PLOT`); None — живой или неизвестно. Показывается над графиком.
+    pub origin: Option<String>,
+    /// Чётность цикла (`db::PARITY_*`): из телеметрии или от агента; None — неизвестна.
+    pub parity: Option<String>,
     pub sns1: VecDeque<Point>,
     pub sns2: VecDeque<Point>,
     pub sns2_temp: VecDeque<Point>,
@@ -52,7 +61,7 @@ impl EventCycle {
         Self::with_time(
             source,
             event_id,
-            chrono::Local::now().format("%H:%M:%S").to_string(),
+            chrono::Local::now().format(START_FMT).to_string(),
         )
     }
 
@@ -61,6 +70,8 @@ impl EventCycle {
             source,
             event_id,
             started_at,
+            origin: None,
+            parity: None,
             sns1: VecDeque::new(),
             sns2: VecDeque::new(),
             sns2_temp: VecDeque::new(),
@@ -120,6 +131,12 @@ impl DataStore {
 
         let cap = self.max_points_per_series;
         let c = &mut self.cycles[idx];
+        // Чётность цикла приходит в отсчётах телеметрии (когда известна).
+        if let Some(p) = &s.cycle_parity {
+            if c.parity.as_ref() != Some(p) {
+                c.parity = Some(p.clone());
+            }
+        }
         // Гард монотонности: внутри цикла cycle_time строго растёт. Точку с
         // cycle_time не больше последнего отбрасываем — это дубликат (повторный
         // бэкафилл агента при реконнекте) или возврат назад. Иначе линия рисуется
@@ -146,10 +163,11 @@ impl DataStore {
         &self.cycles
     }
 
-    pub fn has_cycle(&self, source: &str, event_id: i64) -> bool {
+    /// Замер в памяти и в нём есть точки (а не только что созданный пустой цикл).
+    pub fn has_points(&self, source: &str, event_id: i64) -> bool {
         self.cycles
             .iter()
-            .any(|c| c.source == source && c.event_id == event_id)
+            .any(|c| c.source == source && c.event_id == event_id && !c.sns2.is_empty())
     }
 
     /// Подготовить цикл к загрузке из агента: создать/очистить его серии.
@@ -161,6 +179,8 @@ impl DataStore {
             .find(|c| c.source == source && c.event_id == event_id)
         {
             c.clear_points();
+            c.origin = None;
+            c.parity = None;
             if !started_at.is_empty() {
                 c.started_at = started_at;
             }
@@ -171,6 +191,48 @@ impl DataStore {
             self.cycles
                 .push(EventCycle::with_time(source.to_string(), event_id, started_at));
         }
+    }
+
+    /// Отметить, откуда архивный замер. У замера из таблицы plot нет sns1 — нули,
+    /// записанные при загрузке, убираем, чтобы на графике не было ложной линии.
+    pub fn set_origin(&mut self, source: &str, event_id: i64, origin: Option<String>) {
+        if let Some(c) = self
+            .cycles
+            .iter_mut()
+            .find(|c| c.source == source && c.event_id == event_id)
+        {
+            if origin.as_deref() == Some(broadcast_monitor::db::SRC_PLOT) {
+                c.sns1.clear();
+            }
+            c.origin = origin;
+        }
+    }
+
+    /// Чётность цикла (от агента — для архивного и сохранённого замера).
+    pub fn set_parity(&mut self, source: &str, event_id: i64, parity: Option<String>) {
+        if let Some(c) = self
+            .cycles
+            .iter_mut()
+            .find(|c| c.source == source && c.event_id == event_id)
+        {
+            if parity.is_some() {
+                c.parity = parity;
+            }
+        }
+    }
+
+    pub fn cycle_parity(&self, source: &str, event_id: i64) -> Option<String> {
+        self.cycles
+            .iter()
+            .find(|c| c.source == source && c.event_id == event_id)
+            .and_then(|c| c.parity.clone())
+    }
+
+    pub fn cycle_origin(&self, source: &str, event_id: i64) -> Option<String> {
+        self.cycles
+            .iter()
+            .find(|c| c.source == source && c.event_id == event_id)
+            .and_then(|c| c.origin.clone())
     }
 
     pub fn cycle_started_at(&self, source: &str, event_id: i64) -> Option<String> {
